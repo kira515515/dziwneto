@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Web MMORPG Prototype</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; font-family: system-ui, sans-serif; overscroll-behavior: none; -webkit-user-select: none; user-select: none; }
+  canvas { display: block; touch-action: none; }
+  #hud { position: fixed; top: 10px; left: 10px; right: 60px; color: #fff; font-size: 13px; text-shadow: 0 1px 2px #000; pointer-events: none; }
+  #chat { position: fixed; left: 10px; bottom: 10px; width: 340px; color: #fff; font-size: 13px; }
+  #log { height: 140px; overflow-y: auto; background: rgba(0,0,0,.45); padding: 6px; border-radius: 6px 6px 0 0; -webkit-user-select: text; user-select: text; }
+  #log div { margin: 2px 0; text-shadow: 0 1px 2px #000; }
+  #chatInput { width: 100%; box-sizing: border-box; padding: 6px; border: 0; border-radius: 0 0 6px 6px; background: rgba(0,0,0,.7); color: #fff; outline: none; font-size: 14px; -webkit-user-select: text; user-select: text; }
+  #login { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.75); z-index: 10; }
+  #login form { background: #222; padding: 24px; border-radius: 10px; color: #fff; text-align: center; }
+  #login input, #login button { padding: 10px; font-size: 16px; margin-top: 10px; border-radius: 6px; border: 0; }
+  #login button { background: #4a90e2; color: #fff; cursor: pointer; }
+
+  /* ---- touch controls (only shown on phones/tablets) ---- */
+  #joy, #chatBtn { display: none; }
+  body.touch #joy { display: block; position: fixed; left: 24px; bottom: 24px; width: 130px; height: 130px; border-radius: 50%; background: rgba(255,255,255,.18); border: 2px solid rgba(255,255,255,.4); touch-action: none; z-index: 5; }
+  body.touch #knob { position: absolute; left: 40px; top: 40px; width: 50px; height: 50px; border-radius: 50%; background: rgba(255,255,255,.7); pointer-events: none; }
+  body.touch #chatBtn { display: block; position: fixed; top: 8px; right: 8px; width: 44px; height: 44px; font-size: 22px; border: 0; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; z-index: 6; }
+  body.touch #chat { display: none; top: 60px; bottom: auto; left: 10px; width: calc(100% - 20px); z-index: 6; }
+  body.touch.chatopen #chat { display: block; }
+</style>
+</head>
+<body>
+<div id="login">
+  <form id="loginForm">
+    <h2>Enter the world</h2>
+    <input id="nameInput" maxlength="16" placeholder="Your name" autofocus><br>
+    <button type="submit">Play</button>
+  </form>
+</div>
+<div id="hud"><span id="hint"></span> &nbsp;|&nbsp; <span id="count"></span></div>
+<div id="chat"><div id="log"></div><input id="chatInput" placeholder="Press Enter to chat..." maxlength="200"></div>
+<div id="joy"><div id="knob"></div></div>
+<button id="chatBtn" aria-label="Chat">&#128172;</button>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { Client } from "https://esm.sh/colyseus.js@0.15.28";
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const isTouch = matchMedia("(pointer: coarse)").matches;
+if (isTouch) document.body.classList.add("touch");
+document.getElementById("hint").textContent = isTouch
+  ? "Joystick: move | Tap ground: walk there | Drag: rotate | Pinch: zoom"
+  : "WASD: move | Click ground: walk there | Drag or Q/E: rotate | Wheel: zoom | Enter: chat";
+
+// ---------- 1. Basic 3D scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 40, 120);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 300);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+const canvas = renderer.domElement;
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x446644, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(30, 50, 20);
+sun.castShadow = true;
+sun.shadow.camera.left = sun.shadow.camera.bottom = -60;
+sun.shadow.camera.right = sun.shadow.camera.top = 60;
+sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun);
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(100, 100),
+  new THREE.MeshStandardMaterial({ color: 0x4caf50 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+scene.add(new THREE.GridHelper(100, 50, 0x2e7d32, 0x2e7d32));
+
+for (let i = 0; i < 40; i++) {
+  const tree = new THREE.Group();
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.4, 2), new THREE.MeshStandardMaterial({ color: 0x8d6e63 }));
+  trunk.position.y = 1; trunk.castShadow = true;
+  const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.5, 3.5, 8), new THREE.MeshStandardMaterial({ color: 0x1b5e20 }));
+  leaves.position.y = 3.7; leaves.castShadow = true;
+  tree.add(trunk, leaves);
+  tree.position.set((Math.random() - 0.5) * 96, 0, (Math.random() - 0.5) * 96);
+  scene.add(tree);
+}
+
+// Yellow ring that shows where you clicked
+const marker = new THREE.Mesh(
+  new THREE.RingGeometry(0.4, 0.6, 24),
+  new THREE.MeshBasicMaterial({ color: 0xffeb3b, side: THREE.DoubleSide })
+);
+marker.rotation.x = -Math.PI / 2;
+marker.visible = false;
+scene.add(marker);
+
+// ---------- 2. Player visuals ----------
+function makeNameLabel(text) {
+  const c = document.createElement("canvas");
+  c.width = 256; c.height = 64;
+  const g = c.getContext("2d");
+  g.font = "bold 32px sans-serif";
+  g.textAlign = "center";
+  g.lineWidth = 6; g.strokeStyle = "#000"; g.fillStyle = "#fff";
+  g.strokeText(text, 128, 44); g.fillText(text, 128, 44);
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false }));
+  sprite.scale.set(3, 0.75, 1);
+  sprite.position.y = 2.6;
+  return sprite;
+}
+
+function makePlayerMesh(name, isMe) {
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.5, 1, 4, 12),
+    new THREE.MeshStandardMaterial({ color: isMe ? 0x3b82f6 : 0xef4444 })
+  );
+  body.position.y = 1;
+  body.castShadow = true;
+  const nose = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.25, 0.4), new THREE.MeshStandardMaterial({ color: 0xffffff }));
+  nose.position.set(0, 1.4, 0.5);
+  group.add(body, nose, makeNameLabel(name));
+  scene.add(group);
+  return group;
+}
+
+// ---------- 3. Networking ----------
+const players = new Map(); // sessionId -> { mesh, target:{x,z,rot} }
+let room = null;
+let me = null;
+const logEl = document.getElementById("log");
+const countEl = document.getElementById("count");
+
+function addLog(from, text) {
+  const d = document.createElement("div");
+  d.textContent = `${from}: ${text}`;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+async function join(name) {
+  const protocol = location.protocol === "https:" ? "wss" : "ws";
+  const client = new Client(`${protocol}://${location.host}`);
+  room = await client.joinOrCreate("world", { name });
+  me = room.sessionId;
+
+  room.state.players.onAdd((p, id) => {
+    const mesh = makePlayerMesh(p.name, id === me);
+    mesh.position.set(p.x, 0, p.z);
+    players.set(id, { mesh, target: { x: p.x, z: p.z, rot: p.rot } });
+    p.onChange(() => {
+      const e = players.get(id);
+      if (e) { e.target.x = p.x; e.target.z = p.z; e.target.rot = p.rot; }
+    });
+    countEl.textContent = `Players online: ${players.size}`;
+  });
+  room.state.players.onRemove((p, id) => {
+    const e = players.get(id);
+    if (e) scene.remove(e.mesh);
+    players.delete(id);
+    countEl.textContent = `Players online: ${players.size}`;
+  });
+  room.onMessage("chat", (m) => addLog(m.from, m.text));
+}
+
+// ---------- 4. Camera (orbits around your player) ----------
+let yaw = 0, pitch = 0.7, dist = 18;
+
+// ---------- 5. Keyboard + chat ----------
+const keys = {};
+const chatInput = document.getElementById("chatInput");
+const chatBtn = document.getElementById("chatBtn");
+
+function closeChat() {
+  chatInput.blur();
+  document.body.classList.remove("chatopen");
+}
+chatBtn.addEventListener("click", () => {
+  const open = document.body.classList.toggle("chatopen");
+  if (open) chatInput.focus(); else chatInput.blur();
+});
+
+addEventListener("keydown", (e) => {
+  if (document.activeElement === chatInput) {
+    if (e.key === "Enter") {
+      if (chatInput.value.trim() && room) room.send("chat", { text: chatInput.value });
+      chatInput.value = "";
+      closeChat();
+    }
+    if (e.key === "Escape") closeChat();
+    return;
+  }
+  if (e.key === "Enter") { chatInput.focus(); e.preventDefault(); return; }
+  keys[e.code] = true;
+});
+addEventListener("keyup", (e) => { keys[e.code] = false; });
+addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
+
+// ---------- 6. Mouse / touch on the 3D view ----------
+// Drag = rotate camera. Quick tap/click without dragging = walk there.
+// Two fingers = pinch zoom. Mouse wheel = zoom.
+const pointers = new Map();
+const raycaster = new THREE.Raycaster();
+const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const hit = new THREE.Vector3();
+const ndc = new THREE.Vector2();
+let clickTarget = null;
+
+function clickToMove(cx, cy) {
+  ndc.set((cx / innerWidth) * 2 - 1, -(cy / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  if (raycaster.ray.intersectPlane(groundPlane, hit)) {
+    clickTarget = { x: clamp(hit.x, -48, 48), z: clamp(hit.z, -48, 48) };
+    marker.position.set(clickTarget.x, 0.05, clickTarget.z);
+    marker.visible = true;
+  }
+}
+
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: false });
+});
+canvas.addEventListener("pointermove", (e) => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+
+  if (pointers.size === 2) { // pinch zoom
+    const [a, b] = [...pointers.values()];
+    const oldD = Math.hypot(a.x - b.x, a.y - b.y);
+    p.x = e.clientX; p.y = e.clientY;
+    const newD = Math.hypot(a.x - b.x, a.y - b.y);
+    dist = clamp(dist - (newD - oldD) * 0.05, 6, 35);
+    a.moved = b.moved = true;
+    return;
+  }
+
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (Math.hypot(e.clientX - p.sx, e.clientY - p.sy) > 8) p.moved = true;
+  if (p.moved) {
+    yaw -= dx * 0.005;
+    pitch = clamp(pitch + dy * 0.005, 0.15, 1.35);
+  }
+});
+canvas.addEventListener("pointerup", (e) => {
+  const p = pointers.get(e.pointerId);
+  pointers.delete(e.pointerId);
+  if (p && !p.moved && performance.now() - p.t < 500 && me) clickToMove(e.clientX, e.clientY);
+});
+canvas.addEventListener("pointercancel", (e) => pointers.delete(e.pointerId));
+canvas.addEventListener("wheel", (e) => { dist = clamp(dist + e.deltaY * 0.01, 6, 35); });
+
+// ---------- 7. Virtual joystick (phones) ----------
+const joyEl = document.getElementById("joy");
+const knob = document.getElementById("knob");
+const joy = { active: false, id: null, fa: 0, st: 0 }; // fa = forward amount, st = strafe amount
+
+function joyMove(e) {
+  const r = joyEl.getBoundingClientRect();
+  let dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
+  let dy = (e.clientY - (r.top + r.height / 2)) / (r.height / 2);
+  const l = Math.hypot(dx, dy);
+  if (l > 1) { dx /= l; dy /= l; }
+  knob.style.transform = `translate(${dx * 40}px, ${dy * 40}px)`;
+  if (l < 0.15) { joy.fa = 0; joy.st = 0; } else { joy.st = dx; joy.fa = -dy; }
+}
+function joyEnd(e) {
+  if (e.pointerId !== joy.id) return;
+  joy.active = false; joy.fa = 0; joy.st = 0;
+  knob.style.transform = "";
+}
+joyEl.addEventListener("pointerdown", (e) => {
+  joy.active = true; joy.id = e.pointerId;
+  joyEl.setPointerCapture(e.pointerId);
+  joyMove(e);
+  e.preventDefault();
+});
+joyEl.addEventListener("pointermove", (e) => { if (joy.active && e.pointerId === joy.id) joyMove(e); });
+joyEl.addEventListener("pointerup", joyEnd);
+joyEl.addEventListener("pointercancel", joyEnd);
+
+// ---------- 8. Turn all input into one movement direction ----------
+// "Forward" means away from the camera, so W always walks into the screen.
+function dirFromCamera(fa, st) {
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw); // forward
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw);  // right
+  return { x: fx * fa + rx * st, z: fz * fa + rz * st };
+}
+
+function getInput() {
+  let fa = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  let st = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  fa = clamp(fa + joy.fa, -1, 1);
+  st = clamp(st + joy.st, -1, 1);
+
+  if (Math.abs(fa) > 0.01 || Math.abs(st) > 0.01) { // manual control cancels click-to-move
+    clickTarget = null; marker.visible = false;
+    return dirFromCamera(fa, st);
+  }
+  if (clickTarget) {
+    const mine = players.get(me);
+    if (mine) {
+      const dx = clickTarget.x - mine.target.x, dz = clickTarget.z - mine.target.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 0.5) { clickTarget = null; marker.visible = false; }
+      else return { x: dx / d, z: dz / d };
+    }
+  }
+  return { x: 0, z: 0 };
+}
+
+let lastSent = "", lastSentT = 0;
+function sendInput() {
+  if (!room) return;
+  const d = getInput();
+  let x = d.x, z = d.z;
+  const len = Math.hypot(x, z);
+  if (len > 1) { x /= len; z /= len; }
+  x = Math.round(x * 100) / 100;
+  z = Math.round(z * 100) / 100;
+  const key = x + "," + z;
+  const now = performance.now();
+  const stopping = x === 0 && z === 0;
+  // send when it changes, but not more than ~16 times a second (stop is always sent at once)
+  if (key !== lastSent && (stopping || now - lastSentT > 60)) {
+    lastSent = key; lastSentT = now;
+    room.send("input", { x, z });
+  }
+}
+
+// ---------- 9. Main loop ----------
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+
+  if (document.activeElement !== chatInput) {
+    if (keys.KeyQ) yaw += 1.8 * dt;
+    if (keys.KeyE) yaw -= 1.8 * dt;
+  }
+  sendInput();
+
+  const smooth = 1 - Math.exp(-12 * dt);
+  players.forEach((e) => {
+    e.mesh.position.x += (e.target.x - e.mesh.position.x) * smooth;
+    e.mesh.position.z += (e.target.z - e.mesh.position.z) * smooth;
+    let diff = e.target.rot - e.mesh.rotation.y;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    e.mesh.rotation.y += diff * smooth;
+  });
+
+  const mine = players.get(me);
+  if (mine) {
+    const p = mine.mesh.position;
+    const cp = Math.cos(pitch);
+    camera.position.set(
+      p.x + Math.sin(yaw) * cp * dist,
+      Math.sin(pitch) * dist + 1,
+      p.z + Math.cos(yaw) * cp * dist
+    );
+    camera.lookAt(p.x, 1, p.z);
+  } else {
+    camera.position.set(0, 25, 30);
+    camera.lookAt(0, 0, 0);
+  }
+  renderer.render(scene, camera);
+}
+animate();
+
+// ---------- 10. Login ----------
+document.getElementById("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("nameInput").value;
+  try {
+    await join(name);
+    document.getElementById("login").remove();
+  } catch (err) {
+    alert("Could not connect to the server. Is it running? " + err.message);
+  }
+});
+</script>
+</body>
+</html>
